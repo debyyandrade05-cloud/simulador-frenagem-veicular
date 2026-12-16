@@ -1,0 +1,782 @@
+import pygame, random, math, sys
+from builtins import max as builtin_max, min as builtin_min
+
+pygame.init()
+pygame.display.set_caption("SEMAFARO E FRENAGEM VEICULAR")
+W, H = 1440, 810
+screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
+clock = pygame.time.Clock()
+
+# ---------- PALETA / FONTES & CACHE ----------
+WHITE=(245,248,255); INK=(12,22,43); PANEL=(10,23,48)
+YELLOW=(255,210,65); RED=(240,65,75); GREEN=(55,220,125); CYAN=(85,220,245)
+CAR_COLORS = [
+    ("Prata Lunar (Civic)", (200,205,215)), ("Branco Pérola", (230,235,245)),
+    ("Preto Cristal", (30,32,38)), ("Vermelho Rally", (215,45,45)),
+    ("Azul Cósmico", (35,100,195)), ("Cinza Polished", (110,115,125)),
+    ("Laranja Fogo", (235,110,30)), ("Roxo Synth", (135,75,195)),
+]
+ROAD_TYPES = [("Seca", .90), ("Molhada", .55), ("Óleo", .30)]
+TIRES = [("Novos (100%)", 1.0), ("Desgastados (70%)", .72), ("Carecas (40%)", .43)]
+
+QUIZ_QUESTIONS = [
+    {
+        "q": "1. Durante o tempo de reação do motorista (antes de pisar no freio), qual movimento o carro realiza?",
+        "opts": [
+            "A) MRU (velocidade constante, percorrendo d = v0 · t)",
+            "B) MRUV (desaceleração imediata antes do pedal)",
+            "C) Queda livre com aceleração da gravidade"
+        ],
+        "ans": 0,
+        "exp": "Correto! No tempo de reação (~1 s), o carro ainda mantém velocidade constante (MRU)."
+    },
+    {
+        "q": "2. Segundo a Equação de Torricelli (d_frenagem = v0² / 2·μ·g), se dobrarmos a velocidade inicial (v0):",
+        "opts": [
+            "A) A distância de frenagem cai pela metade",
+            "B) A distância de frenagem também apenas dobra",
+            "C) A distância de frenagem quadruplica (4x maior)"
+        ],
+        "ans": 2,
+        "exp": "Correto! Como v0 está ao quadrado (v0²), dobrar a velocidade multiplica a frenagem por 4."
+    },
+    {
+        "q": "3. O que acontece com a distância de parada em pista com óleo (μ=0,30) e pneus carecas?",
+        "opts": [
+            "A) Diminui, pois o carro desliza mais rápido para parar",
+            "B) Aumenta drasticamente, pois o coeficiente de atrito (μ) fica muito baixo",
+            "C) Não muda, pois a massa do carro compensa o atrito"
+        ],
+        "ans": 1,
+        "exp": "Correto! Quanto menor o coeficiente de atrito efetivo (μ), maior a distância necessária para parar."
+    },
+    {
+        "q": "4. De acordo com o Art. 208 do Código de Trânsito Brasileiro (CTB), avançar o sinal vermelho é:",
+        "opts": [
+            "A) Infração leve sem multa",
+            "B) Permitido em qualquer horário sem redução",
+            "C) Infração gravíssima sujeita a multa"
+        ],
+        "ans": 2,
+        "exp": "Correto! Avançar o sinal vermelho constitui infração gravíssima (Art. 208 do CTB)."
+    },
+    {
+        "q": "5. Como é calculada a Distância Total de Parada de um veículo em emergência?",
+        "opts": [
+            "A) Apenas pela distância de frenagem após o travamento",
+            "B) Pela soma da distância de reação (MRU) com a distância de frenagem (MRUV)",
+            "C) Pela diferença entre velocidade máxima e velocidade mínima"
+        ],
+        "ans": 1,
+        "exp": "Correto! Distância Total = d_reação + d_frenagem."
+    }
+]
+
+_font_cache = {}
+def font(size, bold=True):
+    if g and g.get("settings", {}).get("large_text", False):
+        size = int(size * 1.25)
+    key = (size, bold)
+    if key not in _font_cache:
+        _font_cache[key] = pygame.font.SysFont("arial", size, bold=bold)
+    return _font_cache[key]
+
+def clamp(v, lo, hi): return max(lo, min(hi, v))
+
+def label(surface, text, x, y, size=20, color=WHITE, bold=True):
+    surface.blit(font(size, bold).render(str(text), True, color), (int(x), int(y)))
+
+def panel(surface, rect, color=None, radius=16, border=None):
+    st = g.get("settings", {}) if g else {}
+    if color is None:
+        color = (0, 0, 0) if st.get("high_contrast") else PANEL
+    if border is None:
+        border = WHITE if st.get("high_contrast") else CYAN
+    pygame.draw.rect(screen, color, rect, border_radius=radius)
+    if border: 
+        pygame.draw.rect(screen, border, rect, 3 if st.get("high_contrast") else 2, border_radius=radius)
+
+# ---------- TEXTURA PROCEDURAL OTIMIZADA ----------
+def asphalt_texture():
+    s = pygame.Surface((256, 256))
+    s.fill((51,55,66))
+    for _ in range(3000):
+        x = random.randrange(256); y = random.randrange(256); d = random.randint(-12,12)
+        s.set_at((x, y), (clamp(51+d,0,255), clamp(55+d,0,255), clamp(66+d,0,255)))
+    return s
+ASPHALT = asphalt_texture()
+
+# ---------- ESTADO ----------
+def fresh_state():
+    cars = []
+    lanes = [-1, 1]
+    random.shuffle(lanes)
+    for i in range(2):
+        lane = lanes[i]
+        cars.append({
+            "lane": lane,
+            "z": 450 + i * 500,
+            "speed": random.uniform(50, 70),
+            "color": random.choice([c[1] for c in CAR_COLORS[1:]])
+        })
+            
+    peds = [{"side":side, "z":random.uniform(100,900), "phase":random.random()*6}
+            for side in (-1,1) for _ in range(6)]
+    return {
+        "screen":"menu", "tutorial":False, "speed":0.0, "car_x":W/2, "distance":0.0,
+        "signal_z":750.0, "light":"VERDE", "signal_clock":0.0, "violations":0, "fines":0,
+        "road":0, "tire":0, "color_index":0, "cars":cars, "peds":peds,
+        "message":"Simulador HD Otimizado pronto! Mantenha distância segura.", "message_time":5,
+        "police_time":0, "spawn":0, "collision_active":False,
+        # Controle de medição e fixação da última parada
+        "braking_active": False,
+        "brake_timer": 0.0,
+        "stop_record": None,
+        # Estado do Quiz (5 questões)
+        "quiz_idx": 0,
+        "quiz_selected": None,
+        "quiz_score": 0,
+        "quiz_done": False,
+        "settings":{"volume":70, "large_text":False, "high_contrast":False, "colorblind":False, "reduced_motion":False, "show_hints":True}
+    }
+
+g = fresh_state()
+
+# ---------- CENÁRIO 3D COM CALÇADAS E PISTA LARGA ----------
+def road_bounds(y):
+    horizon_y = int(H * 0.52)
+    t = clamp((y - horizon_y) / (H - horizon_y), 0, 1)
+    half = 120 + 780 * t
+    return W/2 - half, W/2 + half
+
+def sidewalk_bounds(y):
+    horizon_y = int(H * 0.52)
+    t = clamp((y - horizon_y) / (H - horizon_y), 0, 1)
+    half_road = 120 + 780 * t
+    half_side = half_road + 90 + int(50 * t)
+    return W/2 - half_side, W/2 - half_road, W/2 + half_road, W/2 + half_side
+
+def palm(x, y, scale):
+    x, y = int(x), int(y)
+    tronco = [(int(x-5*scale), y), (int(x+5*scale), y), (int(x+2*scale), int(y-90*scale)), (int(x-2*scale), int(y-90*scale))]
+    pygame.draw.polygon(screen, (75, 55, 35), tronco)
+    centro = (x, int(y-90*scale))
+    for angulo in (-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150):
+        rad = math.radians(angulo)
+        ex = int(centro[0] + math.cos(rad) * (65 * scale))
+        ey = int(centro[1] + math.sin(rad) * (48 * scale) * .6)
+        pygame.draw.line(screen, (25, 125, 55), centro, (ex, ey), max(2, int(6 * scale)))
+        pygame.draw.line(screen, (45, 175, 85), centro, (ex, ey), max(1, int(3 * scale)))
+
+def draw_person(x,y,s,phase):
+    pygame.draw.ellipse(screen,(105,88,58),(x-7*s,y+10*s,16*s,5*s))
+    skin=(231,180,143); shirt=(45,95,175)
+    pygame.draw.circle(screen,skin,(int(x),int(y-17*s)),max(3,int(5*s)))
+    pygame.draw.line(screen,shirt,(x,y-11*s),(x,y+4*s),max(3,int(5*s)))
+
+def draw_background():
+    horizon_y = int(H * 0.52)
+    tempo = pygame.time.get_ticks() / 1000
+    dia = (math.sin(tempo * 0.02) + 1) / 2
+    def mistura(a, b, t): return tuple(int(a[i]*t + b[i]*(1-t)) for i in range(3))
+    
+    cor_ceu = mistura((25,155,220), (8,12,38), dia)
+    for y in range(0, horizon_y, 6):
+        f = y / horizon_y
+        pygame.draw.rect(screen, (max(0, cor_ceu[0]-int(f*20)), max(0, cor_ceu[1]-int(f*40)), max(0, cor_ceu[2])), (0, y, W, 6))
+
+    if dia > 0.4:
+        pygame.draw.circle(screen, (255,230,130), (int(W*0.15), int(horizon_y*0.3)), 50)
+    else:
+        pygame.draw.circle(screen, (210,225,255), (int(W*0.85), int(horizon_y*0.25)), 35)
+
+    cor_mont = mistura((70,130,115), (15,22,50), dia)
+    pygame.draw.polygon(screen, cor_mont, [(0,horizon_y),(int(W*0.12),int(horizon_y*0.65)),(int(W*0.25),horizon_y),(int(W*0.4),int(horizon_y*0.55)),(int(W*0.6),horizon_y),(int(W*0.78),int(horizon_y*0.6)),(int(W*0.9),horizon_y),(W,horizon_y)])
+
+    for i in range(16):
+        x = i * int(W/15)
+        alt = 60 + (i * 37) % 130
+        topo = horizon_y - alt
+        pygame.draw.rect(screen, mistura((180,195,210),(18,24,48),dia), (x, topo, int(W/16)-4, alt))
+        
+        win_surf = pygame.Surface((6, 10), pygame.SRCALPHA)
+        win_surf.fill((255, 235, 120, 150))
+        for c in range(2):
+            for l in range(max(1, alt//22)):
+                screen.blit(win_surf, (x + 8 + c*18, topo + 10 + l*18))
+
+    pygame.draw.rect(screen, mistura((85,105,100),(14,18,38),dia), (0, horizon_y, W, H-horizon_y))
+    pygame.draw.line(screen, CYAN, (0, horizon_y + 3), (W, horizon_y + 3), 3)
+
+# ---------- CARRO PADRÃO ----------
+def draw_car(x, y, scale, color, police=False):
+    w, h = 104 * scale, 86 * scale
+    
+    pygame.draw.ellipse(screen, (10, 12, 18), (int(x-w*.58), int(y+h*.84), int(w*1.16), int(h*.2)))
+
+    for side in (-1, 1):
+        pygame.draw.rect(screen, (20, 22, 28), (int(x + side*w*.46 - 8*scale), int(y + h*.48), int(15*scale), int(32*scale)), border_radius=5)
+        pygame.draw.circle(screen, (210, 215, 225), (int(x + side*w*.46), int(y + h*.64)), int(4*scale))
+
+    body = [
+        (x-w*.46, y+h*.82), (x-w*.49, y+h*.48), (x-w*.40, y+h*.26),
+        (x-w*.24, y+h*.08), (x-w*.14, y+h*.03), (x+w*.14, y+h*.03),
+        (x+w*.24, y+h*.08), (x+w*.40, y+h*.26), (x+w*.49, y+h*.48), (x+w*.46, y+h*.82)
+    ]
+    pygame.draw.polygon(screen, (10, 12, 18), [(a, b+4*scale) for a, b in body])
+    pygame.draw.polygon(screen, color, body)
+
+    pygame.draw.polygon(screen, (max(0, color[0]-35), max(0, color[1]-35), max(0, color[2]-35)), [
+        (x - 5*scale, y + h*.06), (x + 5*scale, y + h*.06),
+        (x + 8*scale, y + h*.78), (x - 8*scale, y + h*.78)
+    ])
+
+    for side in (-1, 1):
+        pygame.draw.rect(screen, (max(0, color[0]-20), max(0, color[1]-20), max(0, color[2]-20)), (int(x + side*w*.44 - 3*scale), int(y + h*.28), int(6*scale), int(8*scale)), border_radius=2)
+
+    windshield = [(x-w*.24, y+h*.28), (x-w*.15, y+h*.10), (x+w*.15, y+h*.10), (x+w*.24, y+h*.28)]
+    pygame.draw.polygon(screen, (15, 22, 35), windshield)
+    pygame.draw.line(screen, (170, 225, 255), (x-w*.13, y+h*.14), (x+w*.13, y+h*.14), max(1, int(2*scale)))
+
+    for side in (-1, 1):
+        pygame.draw.rect(screen, (245, 248, 255), (int(x+side*w*.39-9*scale), int(y+h*.45), int(16*scale), int(7*scale)), border_radius=3)
+        pygame.draw.rect(screen, (110, 215, 255), (int(x+side*w*.39-7*scale), int(y+h*.47), int(12*scale), int(3*scale)), border_radius=2)
+
+    pygame.draw.rect(screen, (25, 28, 35), (int(x - w*.22), int(y + h*.48), int(w*.44), int(6*scale)), border_radius=2)
+    pygame.draw.rect(screen, (230, 235, 245), (int(x - w*.12), int(y + h*.78), int(w*.24), max(2, int(4*scale))), border_radius=2)
+
+    if police:
+        pygame.draw.rect(screen, (240, 242, 245), (int(x-w*.44), int(y+h*.36), int(w*.88), int(h*.12)))
+        pygame.draw.rect(screen, (25, 80, 220), (int(x-w*.44), int(y+h*.36), int(w*.88), max(2, int(4*scale))))
+        pisc = (pygame.time.get_ticks() // 120) % 2 == 0
+        pygame.draw.rect(screen, RED if pisc else CYAN, (int(x-9*scale), int(y-8*scale), int(9*scale), int(7*scale)), border_radius=2)
+        pygame.draw.rect(screen, CYAN if pisc else RED, (int(x), int(y-8*scale), int(9*scale), int(7*scale)), border_radius=2)
+
+def draw_rain():
+    horizon_y = int(H * 0.52)
+    tempo = pygame.time.get_ticks() / 1000
+    sombra = pygame.Surface((W, horizon_y), pygame.SRCALPHA)
+    sombra.fill((10,18,35,110))
+    screen.blit(sombra, (0,0))
+    for i in range(150):
+        rx = (i*97 + int(tempo*400)) % W
+        ry = (i*53 + int(tempo*850)) % horizon_y
+        pygame.draw.line(screen, (180, 220, 255), (rx, ry), (rx-3, ry+14), 1)
+
+def draw_world():
+    draw_background()
+    horizon_y = int(H * 0.52)
+
+    for y_val in range(horizon_y, H, 20):
+        next_y = min(H, y_val + 20)
+        s_l1, s_l2, s_r1, s_r2 = sidewalk_bounds(y_val)
+        ns_l1, ns_l2, ns_r1, ns_r2 = sidewalk_bounds(next_y)
+        pygame.draw.polygon(screen, (125, 130, 140), [(s_l1, y_val), (s_l2, y_val), (ns_l2, next_y), (ns_l1, next_y)])
+        pygame.draw.polygon(screen, (125, 130, 140), [(s_r1, y_val), (s_r2, y_val), (ns_r2, next_y), (ns_r1, next_y)])
+
+    for side in (-1, 1):
+        for i in range(8):
+            y = horizon_y + 20 + i * int((H - horizon_y)/8)
+            t = (y - horizon_y) / (H - horizon_y)
+            half_road = 120 + 780 * t
+            x = W/2 + side * (half_road + 115 + int(35*t))
+            palm(x, y, 0.35 + i * 0.1)
+
+    lt, rt = road_bounds(horizon_y)
+    lb, rb = road_bounds(H)
+    poly = [(int(lt), horizon_y), (int(rt), horizon_y), (int(rb), H), (int(lb), H)]
+    
+    road = pygame.Surface((W, H), pygame.SRCALPHA)
+    for yy in range(horizon_y, H, 256):
+        for xx in range(0, W, 256): road.blit(ASPHALT, (xx, yy))
+    mask = pygame.Surface((W, H), pygame.SRCALPHA)
+    pygame.draw.polygon(mask, (255,255,255,255), poly)
+    road.blit(mask, (0,0), special_flags=pygame.BLEND_RGBA_MULT)
+    
+    if g["road"] == 1:
+        wet_overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+        wet_overlay.fill((20, 45, 75, 95))
+        road.blit(wet_overlay, (0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+        
+    screen.blit(road, (0,0))
+
+    if g["signal_z"] < 900:
+        ped_y = horizon_y + (1 - clamp(g["signal_z"]/900, 0, 1)) * (H - horizon_y - 80)
+        t_ped = (ped_y - horizon_y) / (H - horizon_y)
+        lt_ped, rt_ped = road_bounds(ped_y)
+        num_listras = 10
+        largura_faixa = (rt_ped - lt_ped) / num_listras
+        for i in range(num_listras):
+            fx1 = lt_ped + i * largura_faixa
+            fx2 = fx1 + largura_faixa * 0.7
+            pygame.draw.polygon(screen, (240, 240, 250), [
+                (int(fx1), int(ped_y)), 
+                (int(fx2), int(ped_y)), 
+                (int(fx2 + 12*t_ped), int(ped_y + 12*t_ped)), 
+                (int(fx1 + 12*t_ped), int(ped_y + 12*t_ped))
+            ])
+
+    if g["road"] == 1:
+        draw_rain()
+    elif g["road"] == 2:
+        for i in range(16):
+            y = horizon_y + 40 + i * 22
+            ox = W/2 + math.sin(i*2.2)*200
+            pygame.draw.ellipse(screen, (25,22,35), (int(ox), int(y), random.randint(30,70), 8))
+
+    offset = (g["distance"]*8) % 90
+    for lane in (-1, 1):
+        for i in range(12):
+            y = horizon_y + ((i*90 + offset) % (H - horizon_y))
+            t = (y - horizon_y) / (H - horizon_y)
+            y2 = min(H, y + 18 + 35*t)
+            t2 = (y2 - horizon_y) / (H - horizon_y)
+            x1 = W/2 + lane * (40 + 400*t)
+            x2 = W/2 + lane * (40 + 400*t2)
+            pygame.draw.line(screen, YELLOW, (int(x1), int(y)), (int(x2), int(y2)), max(2, int(2+4*t)))
+
+    if g["signal_z"] < 800:
+        sy = horizon_y + (1 - clamp(g["signal_z"]/800, 0, 1)) * int((H - horizon_y)*0.6)
+        sx = W/2 - 350 - (800 - g["signal_z"])*.2
+        pygame.draw.line(screen, (50,55,65), (sx, sy+20), (sx, sy+120), 8)
+        pygame.draw.rect(screen, (25,28,35), (sx-18, sy-30, 36, 78), border_radius=8)
+        for idx, name in enumerate(("VERMELHO","AMARELO","VERDE")):
+            col = {"VERMELHO":RED,"AMARELO":YELLOW,"VERDE":GREEN}[name] if g["light"]==name else (60,65,75)
+            pygame.draw.circle(screen, col, (int(sx), int(sy-16 + idx*23)), 9)
+
+    for car in sorted(g["cars"], key=lambda c: c["z"], reverse=True):
+        y = horizon_y + (1 - clamp(car["z"]/1200, 0, 1)) * (H - horizon_y - 80)
+        t = (y - horizon_y) / (H - horizon_y)
+        draw_car(W/2 + car["lane"]*(60 + 420*t), y, 1.25 + t*0.25, car["color"])
+
+    for p in g["peds"]:
+        y = horizon_y + 20 + (1 - clamp(p["z"]/1000, 0, 1)) * (H - horizon_y - 100)
+        t = (y - horizon_y) / (H - horizon_y)
+        draw_person(W/2 + p["side"]*(280 + 600*t), y, 0.4 + 0.6*t, p["phase"])
+
+    draw_car(g["car_x"], H - 190, 1.5, CAR_COLORS[g["color_index"]][1])
+
+    if g["police_time"] > 0:
+        draw_car(g["car_x"] + 130, H - 130, 1.5, (235,238,245), True)
+
+# ---------- INTERFACE & MENU ----------
+def draw_button(rect, text, selected=False, custom_col=None):
+    mouse = pygame.mouse.get_pos()
+    hover = pygame.Rect(rect).collidepoint(mouse)
+    st = g["settings"]
+    if custom_col is not None:
+        col = custom_col
+        border_col = WHITE
+        text_col = WHITE
+    elif st["high_contrast"]:
+        col = (255,255,255) if hover or selected else (0,0,0)
+        border_col = (255,255,0) if hover or selected else (255,255,255)
+        text_col = (0,0,0) if hover or selected else (255,255,255)
+    else:
+        col = (45,105,170) if hover or selected else (24,48,82)
+        border_col = CYAN if hover or selected else (60,85,120)
+        text_col = WHITE
+    
+    panel(screen, rect, col, 12, border_col)
+    label(screen, text, rect[0]+18, rect[1]+11, 20, text_col)
+
+def draw_menu():
+    draw_background()
+    horizon_y = int(H * 0.52)
+    lt, rt = road_bounds(horizon_y)
+    lb, rb = road_bounds(H)
+    pygame.draw.polygon(screen, (45,48,58), [(lt,horizon_y),(rt,horizon_y),(rb,H),(lb,H)])
+    draw_car(W*.75, horizon_y, 2.2, CAR_COLORS[g["color_index"]][1])
+    shade = pygame.Surface((W,H), pygame.SRCALPHA); shade.fill((5,12,30,140)); screen.blit(shade,(0,0))
+    
+    label(screen, "SEMAFARO E FRENAGEM VEICULAR", 70, 65, 42, CYAN)
+    label(screen, "SIMULADOR DE TRÂNSITO E FRENAGEM", 70, 118, 30, YELLOW)
+    label(screen, "Desempenho otimizado, gráficos em alta resolução e física aplicada", 74, 162, 19)
+    
+    buttons = [
+        ("INICIAR SIMULAÇÃO", "play"),
+        ("EXERCÍCIOS DE FÍSICA (5 QUESTÕES)", "quiz"),
+        ("TUTORIAL DE FÍSICA", "tutorial"),
+        ("PERSONALIZAR VEÍCULO", "car"),
+        ("CONFIGURAÇÕES", "settings"),
+        ("ACESSIBILIDADE", "access"),
+        ("SAIR", "quit")
+    ]
+    for i,(name,act) in enumerate(buttons):
+        draw_button((72, 210+i*58, 420, 46), name)
+    label(screen, "Controles: ↑ Acelerar  •  ↓ Frear  •  ← Esquerda  •  → Direita", 72, H-42, 17, YELLOW)
+
+def draw_menu_backdrop(title):
+    draw_menu()
+    panel(screen, (140, 110, W-280, H-165), None, 20, None)
+    label(screen, title, 180, 135, 30, YELLOW)
+
+def draw_quiz():
+    draw_menu_backdrop("EXERCÍCIOS DE FÍSICA — COMPREENSÃO DA FRENAGEM (5 QUESTÕES)")
+    if g["quiz_done"]:
+        score = g["quiz_score"]
+        total = len(QUIZ_QUESTIONS)
+        pct = int((score / total) * 100)
+        label(screen, f"RESULTADO FINAL: {score} de {total} acertos ({pct}%)", 180, 215, 28, GREEN if score >= 3 else YELLOW)
+        msg = "Excelente domínio dos conceitos de MRU, Torricelli e Atrito!" if score >= 4 else "Bom trabalho! Revise o tutorial ou teste no simulador para fixar."
+        label(screen, msg, 180, 270, 20, WHITE)
+        draw_button((180, 350, 280, 50), "REFAZER EXERCÍCIOS")
+        draw_button((180, 565, 200, 48), "VOLTAR")
+        return
+
+    q_obj = QUIZ_QUESTIONS[g["quiz_idx"]]
+    label(screen, f"Questão {g['quiz_idx'] + 1} de {len(QUIZ_QUESTIONS)}  |  Acertos: {g['quiz_score']}", 180, 185, 18, CYAN)
+    label(screen, q_obj["q"], 180, 225, 20, WHITE)
+
+    sel = g["quiz_selected"]
+    ans = q_obj["ans"]
+    for i, opt in enumerate(q_obj["opts"]):
+        c_col = None
+        if sel is not None:
+            if i == ans:
+                c_col = (28, 135, 75)
+            elif i == sel:
+                c_col = (175, 45, 55)
+        draw_button((180, 280 + i * 64, W - 360, 50), opt, selected=(sel == i), custom_col=c_col)
+
+    if sel is not None:
+        feedback_col = GREEN if sel == ans else RED
+        label(screen, q_obj["exp"], 180, 485, 18, feedback_col)
+        btn_txt = "PRÓXIMA QUESTÃO →" if g["quiz_idx"] < len(QUIZ_QUESTIONS) - 1 else "VER RESULTADO FINAL"
+        draw_button((W - 450, 565, 270, 48), btn_txt)
+
+    draw_button((180, 565, 200, 48), "VOLTAR")
+
+def draw_settings():
+    draw_menu_backdrop("CONFIGURAÇÕES")
+    st = g["settings"]
+    rows = [("Volume do Sistema", f"{st['volume']}%"), ("Texto Ampliado", "Ligado" if st["large_text"] else "Desligado"),
+          ("Alto Contraste", "Ligado" if st["high_contrast"] else "Desligado"),
+          ("Modo Daltônico (Sinal Textual)", "Ligado" if st["colorblind"] else "Desligado"),
+          ("Reduzir Movimento / Tremores", "Ligado" if st["reduced_motion"] else "Desligado")]
+    for i,(a,b) in enumerate(rows):
+        y = 220 + i*68
+        label(screen, a, 180, y, 22)
+        draw_button((700, y-6, 320, 46), b)
+    draw_button((180, 575, 200, 48), "VOLTAR")
+
+def draw_access():
+    draw_menu_backdrop("ACESSIBILIDADE")
+    items = [("Texto Ampliado", "large_text"), ("Alto Contraste", "high_contrast"),
+           ("Identificação de Semáforo por Cor e Texto", "colorblind"), ("Reduzir Animações", "reduced_motion")]
+    for i,(name,key) in enumerate(items):
+        draw_button((180, 225+i*78, 720, 50), name + " : " + ("LIGADO" if g["settings"][key] else "DESLIGADO"), g["settings"][key])
+    draw_button((180, 565, 200, 48), "VOLTAR")
+
+def draw_car_custom():
+    draw_menu_backdrop("PERSONALIZAÇÃO DO VEÍCULO")
+    name, col = CAR_COLORS[g["color_index"]]
+    draw_car(W*.72, 300, 2.4, col)
+    label(screen, f"Cor Atual: {name}", 180, 205, 22, YELLOW)
+    for i,(n,c) in enumerate(CAR_COLORS):
+        x = 180 + (i%4)*185; y = 270 + (i//4)*110
+        pygame.draw.rect(screen, c, (x, y, 56, 48), border_radius=10)
+        pygame.draw.rect(screen, WHITE, (x, y, 56, 48), 2, border_radius=10)
+        label(screen, n.split()[0], x, y+55, 15)
+        if i == g["color_index"]: pygame.draw.rect(screen, YELLOW, (x-4, y-4, 64, 56), 3, border_radius=12)
+    draw_button((180, 565, 200, 48), "VOLTAR")
+
+def draw_tutorial():
+    draw_menu_backdrop("TUTORIAL PASSO A PASSO — A FÍSICA DA FRENAGEM")
+    steps = [
+        "1. TEMPO DE REAÇÃO (MRU): Tempo que o motorista leva para acionar o freio (~1 segundo).",
+        "2. DISTÂNCIA DE REAÇÃO: d_reacao = v0 * t_reacao. O veículo avança sem desacelerar!",
+        "3. DISTÂNCIA DE FRENAGEM (MRUV): Baseada na Equação de Torricelli -> d_frenagem = v0² / (2 * μ * g).",
+        "4. A ADERÊNCIA (μ): Pista seca (0.90), molhada (0.55) ou com óleo (0.30) alteram a frenagem.",
+        "5. PNEUS CARECAS: Reduzem drasticamente a aderência e dobram o risco de acidentes.",
+        "NO JOGO: Pressione [1] Seca | [2] Molhada | [3] Óleo | [U] Pneus | [T] Fechar Tutorial."
+    ]
+    for i, line in enumerate(steps):
+        label(screen, line, 180, 210 + i*50, 18, WHITE if i < 5 else YELLOW)
+    draw_button((180, 565, 200, 48), "VOLTAR")
+
+def draw_hud():
+    st = g["settings"]
+    panel(screen, (15, 14, 340, 120))
+    panel(screen, (W-360, 14, 345, 120))
+    panel(screen, (15, H-215, 530, 190))
+    
+    label(screen, f"VELOCIDADE: {int(g['speed'])} km/h", 30, 24, 22, YELLOW)
+    label(screen, f"PISTA: {ROAD_TYPES[g['road']][0].upper()} (μ={ROAD_TYPES[g['road']][1]})", 30, 60, 18, WHITE)
+    label(screen, f"PNEUS: {TIRES[g['tire']][0]}", 30, 90, 18, RED if g["tire"]==2 else WHITE)
+    
+    sig_col = {"VERMELHO":RED,"AMARELO":YELLOW,"VERDE":GREEN}[g["light"]]
+    label(screen, f"SEMÁFORO: {g['light']}", W-340, 24, 22, sig_col)
+    if st["colorblind"]:
+        label(screen, f"[{g['light']}]", W-340, 58, 16, sig_col)
+    label(screen, f"INFRAÇÕES: {g['violations']} | MULTAS: R$ {g['fines']}", W-340, 90, 16, WHITE)
+
+    mu = ROAD_TYPES[g["road"]][1] * TIRES[g["tire"]][1]
+    rec = g["stop_record"]
+
+    # Se o carro parou totalmente (speed == 0) e há uma frenagem registrada, mantém o resultado final fixo!
+    if g["speed"] == 0 and rec is not None:
+        label(screen, f"• RESULTADO FINAL DA PARADA (v₀ = {rec['v0']:.0f} km/h):", 28, H-205, 17, GREEN)
+        label(screen, f"  1. Reação (MRU): {rec['d_reacao']:.1f} m", 28, H-177, 16, WHITE)
+        label(screen, f"  2. Frenagem (MRUV): {rec['d_frenagem']:.1f} m", 28, H-150, 16, WHITE)
+        label(screen, f"  3. Distância Total de Parada: {rec['d_total']:.1f} m", 28, H-123, 17, YELLOW)
+        label(screen, f"  4. Tempo Total de Parada: {rec['t_total']:.2f} s (1.00s reação + {rec['t_frenagem']:.2f}s freio)", 28, H-95, 16, CYAN)
+        label(screen, f"  Atrito Efetivo (μ): {rec['mu']:.2f}  |  [VEÍCULO PARADO]", 28, H-66, 15, GREEN if rec['mu']>0.7 else RED)
+    else:
+        v_ms = g["speed"] / 3.6
+        d_reacao = v_ms * 1.0
+        d_frenagem = (v_ms ** 2) / (2 * max(0.1, mu * 9.81))
+        d_total = d_reacao + d_frenagem
+        t_frenagem_est = v_ms / max(0.1, mu * 9.81)
+        t_total_est = (1.0 + t_frenagem_est) if g["speed"] > 0 else 0.0
+
+        label(screen, "• FÍSICA EM TEMPO REAL (TORRICELLI):", 28, H-205, 17, CYAN)
+        label(screen, f"  1. Reação (MRU): {d_reacao:.1f} m (v₀ · t)", 28, H-177, 16, WHITE)
+        label(screen, f"  2. Frenagem (MRUV): {d_frenagem:.1f} m (v₀² / 2μg)", 28, H-150, 16, WHITE)
+        label(screen, f"  3. Distância Total Estimada: {d_total:.1f} m", 28, H-123, 17, YELLOW)
+        label(screen, f"  4. Tempo de Parada Estimado: {t_total_est:.2f} s", 28, H-95, 16, CYAN)
+        label(screen, f"  Coeficiente de Atrito Efetivo (μ): {mu:.2f}", 28, H-66, 15, GREEN if mu>0.7 else RED)
+
+    if g["settings"]["show_hints"] and g["message_time"] > 0:
+        panel(screen, (W//2-340, H-100, 680, 48))
+        label(screen, g["message"], W//2-320, H-87, 18, YELLOW)
+
+    if g["tire"] == 2:
+        panel(screen, (W//2-190, 14, 380, 42), (160, 30, 40), 10, WHITE)
+        label(screen, f"⚠️ ATENÇÃO: PNEUS CARECAS EM USO!", W//2-175, 22, 16, WHITE)
+
+    if g["tutorial"]:
+        shade = pygame.Surface((W,H), pygame.SRCALPHA); shade.fill((0,0,0,160)); screen.blit(shade,(0,0))
+        panel(screen, (W//2-400, 130, 800, 470))
+        label(screen, "GUIA INTERATIVO DE FRENAGEM E TRÂNSITO", W//2-370, 155, 28, YELLOW)
+        steps = [
+            "• O veículo não para instantaneamente ao acionar o freio.",
+            "• O Tempo de Reação mantém o carro em velocidade constante.",
+            "• A Frenagem Efetiva desacelera o veículo por atrito com o solo.",
+            "• Pistas molhadas ou com óleo reduzem severamente a aderência.",
+            "• Ao parar totalmente, o painel fixa o tempo e a distância final da parada.",
+            "Pressione [ T ] para fechar o tutorial e começar a dirigir."
+        ]
+        for idx, text in enumerate(steps):
+            label(screen, text, W//2-370, 230 + idx*48, 19, WHITE)
+
+# ---------- ATUALIZAÇÃO E EVENTOS ----------
+def say(text, seconds=4):
+    g["message"] = text; g["message_time"] = seconds
+
+def start_game():
+    g["screen"] = "game"; g["tutorial"] = True
+
+def update_game(dt, keys):
+    if g["tutorial"]: return
+
+    accel = keys[pygame.K_UP] or keys[pygame.K_w]
+    brake = keys[pygame.K_DOWN] or keys[pygame.K_s] or keys[pygame.K_SPACE]
+    grip = ROAD_TYPES[g["road"]][1] * TIRES[g["tire"]][1]
+
+    # Se o usuário voltar a acelerar, libera o registro congelado para nova medição
+    if accel:
+        g["braking_active"] = False
+        g["brake_timer"] = 0.0
+        g["stop_record"] = None
+        tracao = clamp(grip / 0.90, 0.3, 1.0)
+        g["speed"] += 60 * tracao * dt
+    else:
+        g["speed"] -= 7 * dt
+
+    # Inicia gravação da frenagem no momento em que o freio é acionado em movimento
+    if brake and g["speed"] > 0.5:
+        if not g["braking_active"]:
+            v0_kmh = g["speed"]
+            v0_ms = v0_kmh / 3.6
+            d_reacao = v0_ms * 1.0
+            d_frenagem = (v0_ms ** 2) / (2 * max(0.1, grip * 9.81))
+            g["braking_active"] = True
+            g["brake_timer"] = 0.0
+            g["stop_record"] = {
+                "v0": v0_kmh,
+                "mu": grip,
+                "d_reacao": d_reacao,
+                "d_frenagem": d_frenagem,
+                "d_total": d_reacao + d_frenagem,
+                "t_frenagem": 0.0,
+                "t_total": 0.0
+            }
+        g["brake_timer"] += dt
+
+    if brake:
+        eficiencia = clamp(grip / 0.90, 0.25, 1.0)
+        g["speed"] -= (30 + 75 * eficiencia) * dt
+
+    g["speed"] = clamp(g["speed"], 0, 230)
+
+    # Quando o veículo chega a 0 km/h após frenagem, fixa o tempo final de parada
+    if g["speed"] == 0 and g["braking_active"] and g["stop_record"] is not None:
+        g["braking_active"] = False
+        g["stop_record"]["t_frenagem"] = g["brake_timer"]
+        g["stop_record"]["t_total"] = 1.0 + g["brake_timer"]
+        say(f"🛑 Parada completa em {g['stop_record']['t_total']:.2f}s ({g['stop_record']['d_total']:.1f}m).", 4)
+
+    steer = int(keys[pygame.K_RIGHT] or keys[pygame.K_d]) - int(keys[pygame.K_LEFT] or keys[pygame.K_a])
+    g["car_x"] += steer * dt * (240 + g["speed"] * 1.5) * (.6 + grip*0.4)
+    if grip < 0.5 and steer and not g["settings"]["reduced_motion"]:
+        g["car_x"] += random.uniform(-1, 1) * dt * 70
+    
+    s_l1, s_l2, s_r1, s_r2 = sidewalk_bounds(H - 190)
+    g["car_x"] = clamp(g["car_x"], s_l1 - 40, s_r2 + 40)
+
+    travel = g["speed"] * dt / 3.6
+    g["distance"] += travel
+    g["signal_z"] -= travel
+    g["signal_clock"] += dt
+    g["light"] = ("VERDE", "AMARELO", "VERMELHO")[int(g["signal_clock"]/5) % 3]
+
+    if g["signal_z"] <= 0:
+        if g["light"] == "VERMELHO" and g["speed"] > 6:
+            g["violations"] += 1
+            g["fines"] += 293
+            g["police_time"] = 7
+            say("🚨 INFRAÇÃO GRAVÍSSIMA (Art. 208 CTB)! Sinal vermelho avançado.", 5)
+        elif g["speed"] < 8:
+            say("✅ Excelente! Parada segura antes da faixa.", 4)
+        else:
+            say("⚠️ Cruzamento ultrapassado com o sinal verde/amarelo.", 4)
+        g["signal_z"] = random.uniform(850, 1100)
+
+    g["police_time"] = max(0, g["police_time"] - dt)
+
+    for c in g["cars"]:
+        c["z"] -= max(12, g["speed"] - c["speed"]) * dt * 1.4
+        if c["z"] < 20:
+            max_z = max([outro["z"] for outro in g["cars"]], default=1000)
+            c["z"] = max_z + random.uniform(400, 500)
+            c["speed"] = random.uniform(50, 70)
+
+    colisao = False
+    horizon_y = int(H * 0.52)
+    jogador_rect = pygame.Rect(int(g["car_x"] - 50), H - 190, 100, 95)
+    for c in g["cars"]:
+        y = horizon_y + (1 - clamp(c["z"]/1200, 0, 1)) * (H - horizon_y - 80)
+        t = (y - horizon_y) / (H - horizon_y)
+        cx = W/2 + c["lane"]*(60 + 420*t)
+        sc = 1.25 + t*0.25
+        c_rect = pygame.Rect(int(cx - 50*sc), int(y), int(104*sc), int(86*sc))
+        if jogador_rect.colliderect(c_rect):
+            colisao = True
+            if not g["collision_active"]:
+                g["speed"] = max(0, g["speed"] - 50)
+                g["car_x"] += -40 if g["car_x"] < cx else 40
+                say("💥 COLISÃO! Mantenha distância de segurança.", 4)
+
+    g["collision_active"] = colisao
+
+    for p in g["peds"]:
+        p["z"] -= max(6, g["speed"]) * dt * 0.55
+        p["phase"] += dt * 4
+        if p["z"] < 10: p["z"] = random.uniform(900, 1200)
+
+    g["message_time"] = max(0, g["message_time"] - dt)
+
+def click_menu(pos):
+    if g["screen"] == "menu":
+        actions = ("play", "quiz", "tutorial", "car", "settings", "access", "quit")
+        for i, act in enumerate(actions):
+            if pygame.Rect(72, 210+i*58, 420, 46).collidepoint(pos):
+                if act == "play": start_game()
+                elif act == "quit": return False
+                else: g["screen"] = act
+    elif g["screen"] == "quiz":
+        if pygame.Rect(180, 565, 200, 48).collidepoint(pos):
+            g["screen"] = "menu"
+        elif g["quiz_done"]:
+            if pygame.Rect(180, 350, 280, 50).collidepoint(pos):
+                g["quiz_idx"] = 0
+                g["quiz_selected"] = None
+                g["quiz_score"] = 0
+                g["quiz_done"] = False
+        else:
+            q_obj = QUIZ_QUESTIONS[g["quiz_idx"]]
+            if g["quiz_selected"] is None:
+                for i in range(len(q_obj["opts"])):
+                    if pygame.Rect(180, 280 + i * 64, W - 360, 50).collidepoint(pos):
+                        g["quiz_selected"] = i
+                        if i == q_obj["ans"]:
+                            g["quiz_score"] += 1
+            else:
+                if pygame.Rect(W - 450, 565, 270, 48).collidepoint(pos):
+                    if g["quiz_idx"] < len(QUIZ_QUESTIONS) - 1:
+                        g["quiz_idx"] += 1
+                        g["quiz_selected"] = None
+                    else:
+                        g["quiz_done"] = True
+    elif g["screen"] == "settings":
+        if pygame.Rect(180, 575, 200, 48).collidepoint(pos): g["screen"] = "menu"
+        else:
+            for i, key in enumerate(("volume", "large_text", "high_contrast", "colorblind", "reduced_motion")):
+                if pygame.Rect(700, 214+i*68, 320, 46).collidepoint(pos):
+                    if key == "volume": g["settings"][key] = (g["settings"][key] + 10) % 110
+                    else: g["settings"][key] = not g["settings"][key]
+    elif g["screen"] == "access":
+        if pygame.Rect(180, 565, 200, 48).collidepoint(pos): g["screen"] = "menu"
+        else:
+            for i, key in enumerate(("large_text", "high_contrast", "colorblind", "reduced_motion")):
+                if pygame.Rect(180, 225+i*78, 720, 50).collidepoint(pos):
+                    g["settings"][key] = not g["settings"][key]
+    elif g["screen"] == "car":
+        if pygame.Rect(180, 565, 200, 48).collidepoint(pos): g["screen"] = "menu"
+        else:
+            for i in range(8):
+                if pygame.Rect(180 + (i%4)*185, 270 + (i//4)*110, 56, 48).collidepoint(pos):
+                    g["color_index"] = i
+    elif g["screen"] == "tutorial":
+        if pygame.Rect(180, 565, 200, 48).collidepoint(pos): g["screen"] = "menu"
+    return True
+
+def main():
+    global W, H, screen
+    running = True
+    while running:
+        dt = min(clock.tick(60)/1000, .04)
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT: running = False
+            elif e.type == pygame.VIDEORESIZE:
+                W = max(1100, e.w); H = max(700, e.h)
+                screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
+            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+                running = click_menu(e.pos)
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    if g["screen"] == "game": g["screen"] = "menu"; g["tutorial"] = False
+                    else: running = False
+                elif g["screen"] == "game":
+                    if e.key == pygame.K_t: g["tutorial"] = not g["tutorial"]
+                    elif e.key == pygame.K_1: g["road"] = 0; say("Pista Seca selecionada (μ = 0.90).")
+                    elif e.key == pygame.K_2: g["road"] = 1; say("Pista Molhada com Chuva (μ = 0.55).")
+                    elif e.key == pygame.K_3: g["road"] = 2; say("Pista com Óleo (μ = 0.30). Cuidado!")
+                    elif e.key == pygame.K_u:
+                        g["tire"] = (g["tire"] + 1) % 3
+                        say(f"Pneus alterados para: {TIRES[g['tire']][0]}")
+                    elif e.key == pygame.K_c: g["screen"] = "car"
+                    elif e.key == pygame.K_r:
+                        old_color = g["color_index"]
+                        g.update(fresh_state())
+                        g["screen"] = "game"
+                        g["color_index"] = old_color
+        
+        if g["screen"] == "game":
+            update_game(dt, pygame.key.get_pressed())
+            draw_world()
+            draw_hud()
+            label(screen, "↑ Acelerar • ↓ Frear • ← Esquerda • → Direita • 1/2/3 Pistas • U Pneus • T Tutorial", 20, H-22, 14, CYAN)
+        elif g["screen"] == "menu": draw_menu()
+        elif g["screen"] == "quiz": draw_quiz()
+        elif g["screen"] == "settings": draw_settings()
+        elif g["screen"] == "access": draw_access()
+        elif g["screen"] == "car": draw_car_custom()
+        elif g["screen"] == "tutorial": draw_tutorial()
+        
+        pygame.display.flip()
+    pygame.quit(); sys.exit()
+
+if __name__ == "__main__":
+    main()
